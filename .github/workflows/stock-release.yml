@@ -1,0 +1,187 @@
+name: liuqin stock release
+
+# 在你 fork 的 uefi-liuqin 里手动跑一次。
+# 作用：从一个小米全量 OTA（recovery ROM）里抽出 UniXNU-liuqin 的 package.yml 要的
+# stock 输入，打成 AES-256 7z（文件名也加密），发布成本仓库的 release。
+#
+# 为什么需要它：作者在 Document97/uefi-liuqin 的 stock-V14.0.9.0.TMYCNXM release
+# 是用他自己的 LIUQIN_ARTIFACT_PASSWORD 加密的，别人解不开；CI 也不提供"从 OTA
+# 直出 stock"的入口（只有 uefi-liuqin 的 Stage 1 workflow 支持 ota_url）。
+#
+# 跑完之后，回到你 fork 的 UniXNU-liuqin，把 package.yml 里
+#     STOCK_REPO: Document97/uefi-liuqin
+# 改成
+#     STOCK_REPO: <你的账号>/uefi-liuqin
+# 两个仓库的 LIUQIN_ARTIFACT_PASSWORD 必须是同一个值。
+#
+# 注意：这份 workflow 尚未在你的账号上实跑过。首次运行大概率能在"展开 vendor 与
+# modem"一步暴露真实文件名；那一步失败时会打印候选清单，把日志发我，按实际名字改
+# WANT_* 里的模式即可。
+
+on:
+  workflow_dispatch:
+    inputs:
+      ota_url:
+        description: "liuqin 全量 OTA (recovery ROM) 的 https 直链，含 payload.bin"
+        required: true
+        type: string
+      rom_build:
+        description: "写进 stock-manifest.json 的 build 串"
+        default: "V14.0.9.0.TMYCNXM"
+        type: string
+      release_tag:
+        description: "发布 tag，必须与 package.yml 的 STOCK_RELEASE 一致"
+        default: "stock-V14.0.9.0.TMYCNXM"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  stock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      ARTIFACT_PASSWORD: ${{ secrets.LIUQIN_ARTIFACT_PASSWORD }}
+      OTA_URL: ${{ inputs.ota_url }}
+      ROM_BUILD: ${{ inputs.rom_build }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+    steps:
+      - name: artifact password
+        run: |
+          set -euo pipefail
+          if [ "${#ARTIFACT_PASSWORD}" -lt 12 ]; then
+            echo "::error::先在本仓库 Settings → Secrets → Actions 建 LIUQIN_ARTIFACT_PASSWORD（12 位以上）"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          path: uefi
+
+      - name: tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq erofs-utils e2fsprogs p7zip-full python3-pip
+          python3 -m pip install --break-system-packages -q zstandard
+          fsck.erofs --version | head -1
+          7z | head -2
+
+      - name: partitions from the OTA
+        run: |
+          set -euo pipefail
+          python3 uefi/scripts/fetch-liuqin-stock.py \
+            --package "$OTA_URL" --out stock \
+            --partition vendor_boot --partition uefi --partition dtbo \
+            --partition vendor --partition odm --partition modem
+          ls -l stock
+
+      - name: unpack vendor and modem
+        run: |
+          set -euo pipefail
+          mkdir -p found/adsp found/gpu found/wlan found/touch
+
+          # 按 basename 从展开后的镜像根里抓需要的文件；erofs 优先，退到 ext4 挂载。
+          stage() {
+            img="$1"; tag="$2"; out_root="/tmp/root-$tag"
+            mkdir -p "$out_root"
+            if fsck.erofs --extract="$out_root" "$img" >/dev/null 2>&1; then
+              echo "$img: erofs"
+            elif sudo mount -o loop,ro -t ext4 "$img" "$out_root" 2>/dev/null; then
+              echo "$img: ext4 mounted"; echo "$tag" > /tmp/mounted-$tag
+            else
+              echo "::error::$img 既不是 erofs 也挂不上 ext4"
+              file "$img" || true
+              return 1
+            fi
+            find "$out_root" -maxdepth 6 -type f | sed "s|$out_root||" > "/tmp/list-$tag.txt"
+            wc -l "/tmp/list-$tag.txt"
+            copy() {  # copy <dest> <find 表达式...>
+              dest="$1"; shift
+              find "$out_root" -maxdepth 6 -type f "$@" -exec cp -n {} "$dest"/ \; 2>/dev/null || true
+            }
+            copy found/adsp -name 'adsp.mdt' -o -name 'adsp.b*'
+            copy found/gpu  -name 'gmu_gen70000.bin' -o -name 'a730_*'
+            copy found/wlan -name 'amss.bin' -o -name 'amss20.bin' -o -name 'm3.bin' \
+                            -o -name 'regdb.bin' -o -name 'bd_m81gf.elf' -o -name 'bd_m81.elf'
+            copy found/touch -iname '*nt36*'
+            if [ -f "/tmp/mounted-$tag" ]; then sudo umount "$out_root"; rm -f "/tmp/mounted-$tag"; fi
+          }
+
+          stage stock/vendor.img vendor
+          stage stock/modem.img modem
+          [ -f stock/odm.img ] && stage stock/odm.img odm || true
+
+          echo '=== 抓到的文件 ==='
+          ls -l found/* || true
+
+          # 缺东西时把候选清单打出来，便于按真实名字修模式
+          echo '=== NT36532 候选（vendor/modem 里所有含 nt 的固件） ==='
+          grep -iE 'nt3|touch' /tmp/list-vendor.txt /tmp/list-modem.txt 2>/dev/null | head -40 || true
+
+      - name: assemble the stock tree
+        run: |
+          set -euo pipefail
+          tree=tree
+          rm -rf "$tree"; mkdir -p "$tree/fw/adsp" "$tree/fw/gpu" "$tree/fw/wlan" "$tree/touch"
+
+          cp found/adsp/* "$tree/fw/adsp"/ 2>/dev/null || true
+          cp found/gpu/*  "$tree/fw/gpu"/  2>/dev/null || true
+          cp found/wlan/* "$tree/fw/wlan"/ 2>/dev/null || true
+          # 触摸固件：只留 bin/elf 之类，避免把说明文件塞进内核
+          find found/touch -maxdepth 1 -type f \( -name '*.bin' -o -name '*.elf' -o -name '*.fw' -o -name '*.img' \) \
+            -exec cp -n {} "$tree/touch"/ \; 2>/dev/null || true
+
+          cp stock/liuqin-cape.dtb "$tree"/
+          cp stock/uefi.img "$tree"/
+
+          # 触摸校准（Xiaomi 的 bd_m81gf.elf 在 wlan 里，NT36532 若只有一版也照搬）
+          echo '--- 组装结果 ---'
+          find "$tree" -type f | sort
+
+      - name: manifest and verify
+        run: |
+          set -euo pipefail
+          python3 - "$tree" "$ROM_BUILD" <<'EOF'
+          import hashlib, json, sys
+          from pathlib import Path
+          tree, build = Path(sys.argv[1]), sys.argv[2]
+          files = {}
+          for p in sorted(tree.rglob('*')):
+              if p.is_file():
+                  b = p.read_bytes()
+                  files[str(p.relative_to(tree))] = {"bytes": len(b),
+                                                     "sha256": hashlib.sha256(b).hexdigest()}
+          need = ['liuqin-cape.dtb', 'uefi.img',
+                  'fw/gpu/gmu_gen70000.bin', 'fw/gpu/a730_sqe.fw',
+                  'fw/gpu/a730_zap.mdt', 'fw/gpu/a730_zap.b01', 'fw/gpu/a730_zap.b02']
+          miss = [n for n in need if n not in files]
+          if not any(n.startswith('fw/adsp/adsp.') for n in files):
+              miss.append('fw/adsp/adsp.*')
+          for n in ('amss.bin', 'amss20.bin', 'm3.bin', 'regdb.bin'):
+              if f'fw/wlan/{n}' not in files:
+                  miss.append(f'fw/wlan/{n}')
+          if not any(n.startswith('touch/') for n in files):
+              print('::warning::没有 touch/ 固件：能编，但内核不带 NT36532 固件')
+          (tree / 'stock-manifest.json').write_text(
+              json.dumps({"build": build, "files": files}, indent=2) + "\n")
+          print(f'{len(files)} files, build {build}')
+          if miss:
+              print('::error::还缺: ' + ', '.join(miss))
+              sys.exit(1)
+          EOF
+
+      - name: pack and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/upload"; mkdir -p "$out"
+          ( cd "$tree" && 7z a -t7z -mx=9 -mhe=on "-p${ARTIFACT_PASSWORD}" "$out/liuqin-stock.7z" . >/dev/null )
+          7z t "-p${ARTIFACT_PASSWORD}" "$out/liuqin-stock.7z" | tail -2
+          gh release create "$RELEASE_TAG" "$out/liuqin-stock.7z" \
+            -R "$GITHUB_REPOSITORY" \
+            --title "Encrypted stock inputs, liuqin $ROM_BUILD" \
+            --notes "AES-256 encrypted (header included) stock inputs generated from $ROM_BUILD by this fork. Password: the LIUQIN_ARTIFACT_PASSWORD secret." \
+            --clobber
