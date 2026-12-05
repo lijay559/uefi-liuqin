@@ -65,8 +65,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq erofs-utils e2fsprogs p7zip-full python3-pip
           python3 -m pip install --break-system-packages -q zstandard
-          fsck.erofs --version | head -1
-          7z | head -2
+          fsck.erofs -V | head -1 || true
+          7z 2>&1 | head -2 || true
 
       - name: partitions from the OTA
         run: |
